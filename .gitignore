@@ -14,6 +14,12 @@ build/
 .env.local
 .env.*.local
 
+# local database (SQLite files and WAL sidecars)
+data/
+*.db
+*.db-shm
+*.db-wal
+
 # logs and OS noise
 *.log
 .DS_Store

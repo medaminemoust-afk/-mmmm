@@ -25,6 +25,19 @@ interface DeezerTrack {
   album?: { id: number; title: string; cover_big?: string; cover_medium?: string };
 }
 
+interface DeezerAlbum {
+  id: number;
+  title: string;
+  release_date?: string;
+  cover_big?: string;
+  cover_medium?: string;
+  genre_id?: number;
+  genres?: { data?: { id: number; name: string }[] };
+  nb_tracks?: number;
+  artist?: DeezerArtist;
+  tracks?: { data?: DeezerTrack[] };
+}
+
 /* ---------- Audius: independent artists whose whole songs stream ---------- */
 
 interface AudiusUser {
@@ -149,6 +162,221 @@ function deezerTrack(raw: DeezerTrack, sceneId: string, position?: number): Trac
 
 const keep = (list: (Track | null)[]) => mergeTracks(list.filter((track): track is Track => track !== null));
 
+/* ---------- The real Global Top 50: Spotify's published chart ---------- */
+
+/**
+ * The download site doubles as the chart API, so the bundled APK and IPA — which run from
+ * file:// and cannot call a relative /api path — reach the same fifty songs the site serves.
+ */
+const CHART_HOST = 'https://vibe-downloads-lin94f.freebuff.site';
+const CHART_CACHE_KEY = 'vibe.global_chart';
+
+interface ChartEntry {
+  position: number;
+  id: string;
+  title: string;
+  artist: string;
+  duration?: number;
+  preview?: string;
+}
+
+function readChartCache(): Track[] | null {
+  try {
+    const stored = JSON.parse(localStorage.getItem(CHART_CACHE_KEY) || 'null') as { day: string; tracks: Track[] } | null;
+    if (stored?.day === dayKey() && Array.isArray(stored.tracks) && stored.tracks.length >= 20) return stored.tracks;
+  } catch { /* Storage is optional, including in private browsing. */ }
+  return null;
+}
+
+function saveChartCache(tracks: Track[]) {
+  try { localStorage.setItem(CHART_CACHE_KEY, JSON.stringify({ day: dayKey(), tracks })); } catch { /* The chart still plays for this session. */ }
+}
+
+/** Reads the fifty songs from the chart API: our own server first, then the download site. */
+async function fetchChartEntries(): Promise<ChartEntry[]> {
+  const paths = ['/api/charts/spotify?playlist=global', `${CHART_HOST}/api/charts/spotify?playlist=global`];
+  for (const path of paths) {
+    try {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 9000);
+      const response = await fetch(path, { signal: controller.signal, headers: { Accept: 'application/json' } });
+      window.clearTimeout(timer);
+      if (!response.ok) continue;
+      const payload = await response.json() as { tracks?: ChartEntry[] };
+      const entries = (payload.tracks ?? []).filter((entry) => entry?.id && entry.title && entry.artist);
+      if (entries.length >= 20) return entries;
+    } catch { /* Try the next host, then the Deezer chart. */ }
+  }
+  throw new Error('The global chart is unreachable right now.');
+}
+
+/** Runs a fixed number of lookups at a time instead of fifty at once. */
+async function inPool<T>(items: T[], size: number, work: (item: T) => Promise<void>) {
+  const queue = [...items];
+  await Promise.all(Array.from({ length: Math.min(size, queue.length) }, async () => {
+    while (queue.length) {
+      const next = queue.shift();
+      if (next !== undefined) await work(next);
+    }
+  }));
+}
+
+/** Cover, album and play count for a chart song, from the artist + title the chart gives. */
+async function chartDetails(track: Track) {
+  const spotifyId = track.id.replace(/^sp:/, '');
+  try {
+    const song = `track:"${track.title.replace(/["()\[\]]/g, ' ').trim()}" artist:"${track.artist.split(',')[0].trim()}"`;
+    const result = await deezer<{ data?: DeezerTrack[] }>(`search?q=${encodeURIComponent(song)}&limit=3`);
+    const match = (result.data ?? []).map((raw) => deezerTrack(raw, 'global')).filter((item): item is Track => item !== null)[0];
+    if (match) { track.album = match.album; track.artwork = match.artwork; }
+  } catch { /* Fall through to the Spotify cover. */ }
+  if (!track.artwork && spotifyId) {
+    try {
+      const response = await fetch(`https://open.spotify.com/oembed?url=${encodeURIComponent(`https://open.spotify.com/track/${spotifyId}`)}`);
+      if (response.ok) {
+        const data = await response.json() as { thumbnail_url?: string };
+        track.artwork = data.thumbnail_url ?? '';
+      }
+    } catch { /* The row simply keeps the app's placeholder artwork. */ }
+  }
+}
+
+/** Builds today's fifty from the chart, in the chart's own order, with real cover art. */
+async function buildSpotifyGlobal(): Promise<Track[]> {
+  const entries = await fetchChartEntries();
+  const tracks: Track[] = entries.map((entry, index) => ({
+    id: `sp:${entry.id}`,
+    title: entry.title,
+    artist: entry.artist,
+    artistId: `sp:${normalize(entry.artist.split(',')[0])}`,
+    artistHandle: '',
+    artistPhoto: '',
+    album: '',
+    artwork: '',
+    duration: Math.round(entry.duration || 0) || 210,
+    audioUrl: entry.preview || `https://open.spotify.com/track/${entry.id}`,
+    externalUrl: `https://open.spotify.com/track/${entry.id}`,
+    sceneId: 'global',
+    plays: 0,
+    favorites: 0,
+    fullLength: true,
+    chartPosition: entry.position ?? index + 1,
+  }));
+
+  // One Deezer chart call covers most of the fifty with covers, albums and play counts.
+  const index$ = new Map<string, Track>();
+  try {
+    const chart = await deezer<{ data?: DeezerTrack[] }>('chart/0/tracks?limit=100');
+    (chart.data ?? []).forEach((raw) => {
+      const track = deezerTrack(raw, 'global');
+      if (track) index$.set(`${normalize(track.artist)}|${normalize(track.title)}`, track);
+    });
+  } catch { /* The chart still lists the right songs, only without covers. */ }
+
+  const missing: Track[] = [];
+  tracks.forEach((track) => {
+    const hit = index$.get(`${normalize(track.artist)}|${normalize(track.title)}`)
+      ?? index$.get(`${normalize(track.artist.split(',')[0])}|${normalize(track.title)}`);
+    if (!hit) { missing.push(track); return; }
+    track.album = hit.album; track.artwork = hit.artwork; track.plays = hit.plays;
+    track.artistPhoto = hit.artistPhoto; track.artistId = hit.artistId; track.artistHandle = hit.artistHandle;
+  });
+  await inPool(missing.slice(0, 45), 5, chartDetails);
+  return tracks;
+}
+
+function loadSpotifyGlobal(): Promise<Track[]> {
+  const cached = readChartCache();
+  if (cached) return Promise.resolve(cached);
+  return buildSpotifyGlobal().then((tracks) => { saveChartCache(tracks); return tracks; });
+}
+
+/* ---------- Which scene a release belongs to ---------- */
+
+/** Deezer genre id → the Top 50 that owns it, so a new funk record lands in Funk. */
+const GENRE_SCENES: Record<number, string> = {
+  132: 'pop', 116: 'rap', 122: 'reggaeton', 152: 'rock', 113: 'dance', 165: 'rnb',
+  85: 'alternative', 106: 'electro', 144: 'reggae', 129: 'jazz', 84: 'country',
+  169: 'funk', 2: 'afro', 197: 'reggaeton', 67: 'reggaeton', 464: 'rock', 466: 'country', 153: 'jazz',
+};
+
+/** Artists that define a scene, so their new records stay in that scene. */
+const ARTIST_SCENES = new Map<string, string>();
+scenes.forEach((scene) => (scene.artists ?? []).forEach((artist) => {
+  const key = normalize(artist.name);
+  if (!ARTIST_SCENES.has(key)) ARTIST_SCENES.set(key, scene.id);
+}));
+
+/** "New" means released in the last two weeks, which is what a daily playlist promotes. */
+export const FRESH_DAYS = 14;
+
+export function isFreshTrack(track: Track) {
+  if (!track.releaseDate) return false;
+  const released = new Date(track.releaseDate).getTime();
+  return Number.isFinite(released) && Date.now() - released < FRESH_DAYS * 86400000;
+}
+
+/* ---------- Days: every Top 50 is rebuilt once a day ---------- */
+
+/** The day written for a person: "19 Nov". */
+export function dayLabel(date = new Date()) {
+  return date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+}
+
+function daySeed(text: string) {
+  let hash = 2166136261;
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+/** Shuffled by the day, so a list is fixed for one day and different the next morning. */
+function dailyOrder<T>(items: T[], seedText: string): T[] {
+  const result = [...items];
+  let state = daySeed(seedText) || 1;
+  for (let index = result.length - 1; index > 0; index -= 1) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    const swap = state % (index + 1);
+    [result[index], result[swap]] = [result[swap], result[index]];
+  }
+  return result;
+}
+
+/**
+ * A scene playlist is that scene's own chart with its newest releases lifted to the
+ * top half. Today's chart leaders hold the top of the fifty, and the rest of the fifty
+ * is drawn from the scene's wider catalog in a day-seeded order, so tomorrow's list is
+ * not yesterday's — the number one included.
+ */
+export function scenePlaylist(tracks: Track[], size = 50): Track[] {
+  const scene = tracks[0] ? sceneById(tracks[0].sceneId) : undefined;
+  const chart = rankTracks(tracks);
+  // A real chart is shown exactly as the chart publishes it: 1, 2, 3 … Number one is number one,
+  // and the rest never gets shuffled around behind it.
+  if (scene?.kind === 'chart') return chart.slice(0, size);
+  // A compiled scene (a place, a set of names) is redrawn every day: the freshest releases open it,
+  // then the rest of the fifty comes in a day-seeded order, so tomorrow is a different list.
+  const fresh = chart.filter(isFreshTrack).slice(0, 6);
+  const rest = dailyOrder(chart.filter((track) => !fresh.includes(track)), `${dayKey()}|${scene?.id ?? 'scene'}|${size}`)
+    .slice(0, Math.max(size - fresh.length, 0));
+  return mergeTracks(fresh, rest).slice(0, size);
+}
+
+function sceneForRelease(album: DeezerAlbum) {
+  const byArtist = ARTIST_SCENES.get(normalize(album.artist?.name ?? ''));
+  if (byArtist) return byArtist;
+
+  const genreIds = [album.genre_id, ...(album.genres?.data ?? []).map((genre) => genre.id)]
+    .filter((id): id is number => typeof id === 'number');
+  for (const id of genreIds) {
+    const scene = GENRE_SCENES[id];
+    if (scene) return scene;
+  }
+  return 'new';
+}
+
 /** Finds the real artist page so a scene never fills with namesakes. */
 async function resolveArtistId(name: string) {
   const key = normalize(name);
@@ -175,8 +403,9 @@ async function loadArtistScene(scene: Scene, page: number) {
   const batch = entries.slice(page * 6, page * 6 + 6);
   if (!batch.length) return [];
   const ids = await Promise.all(batch.map(async (entry) => entry.id ?? await resolveArtistId(entry.name).catch(() => null)));
+  // Twenty per artist, so the day-seeded fifty has enough to redraw itself every morning.
   const results = await Promise.allSettled(ids.filter((id): id is number => Boolean(id))
-    .map((id) => deezer<{ data?: DeezerTrack[] }>(`artist/${id}/top?limit=12`)));
+    .map((id) => deezer<{ data?: DeezerTrack[] }>(`artist/${id}/top?limit=20`)));
   const done = results.filter((result): result is PromiseFulfilledResult<{ data?: DeezerTrack[] }> => result.status === 'fulfilled');
   if (!done.length) throw new Error('The charts are unreachable right now.');
   return keep(done.flatMap((result) => (result.value.data ?? []).map((raw) => deezerTrack(raw, scene.id))));
@@ -228,14 +457,82 @@ async function loadFullTracks(page: number) {
   return keep((payload.data ?? []).map((song) => audiusTrack(song, 'fulltracks')));
 }
 
+/* ---------- New music: the newest albums in the chart, ranked by release date ---------- */
+
+/** How far back a release can be and still count as a new album in the chart. */
+const RELEASE_WINDOW_DAYS = 150;
+
+async function loadNewReleaseBatch() {
+  // The album chart carries current releases; each album then fills in its date and tracks.
+  const result = await deezer<{ data?: DeezerAlbum[] }>('chart/0/albums?limit=24');
+  const albums = (result.data ?? []).filter((album) => album.id && album.title).slice(0, 12);
+  if (!albums.length) throw new Error('New releases are unreachable right now.');
+
+  const details = (await Promise.allSettled(albums.map((album) => deezer<DeezerAlbum>(`album/${album.id}`))))
+    .flatMap((detail) => detail.status === 'fulfilled' ? [detail.value] : [])
+    .filter((album) => album.tracks?.data?.length);
+  if (!details.length) throw new Error('New releases are unreachable right now.');
+
+  const cut = Date.now() - RELEASE_WINDOW_DAYS * 86400000;
+  const recent = details.filter((album) => {
+    const released = album.release_date ? new Date(album.release_date).getTime() : Number.NaN;
+    return Number.isFinite(released) && released >= cut;
+  });
+  const picked = (recent.length ? recent : details).sort((a, b) => (b.release_date ?? '').localeCompare(a.release_date ?? ''));
+
+  const perAlbum = picked.map((album) => (album.tracks?.data ?? []).slice(0, 3).flatMap((raw) => {
+    const track = deezerTrack(raw, sceneForRelease(album));
+    if (!track) return [];
+    track.album = album.title || track.album;
+    track.artwork = album.cover_big || album.cover_medium || track.artwork;
+    if (album.release_date) track.releaseDate = album.release_date;
+    return [track];
+  }));
+
+  // Round-robin the albums so the grid never shows the same cover three times in a row.
+  const tracks: Track[] = [];
+  for (let round = 0; round < 3; round++) {
+    perAlbum.forEach((album) => { const track = album[round]; if (track) tracks.push(track); });
+  }
+
+  return mergeTracks(tracks).slice(0, 60);
+}
+
+function loadNewReleases(): Promise<Track[]> {
+  const key = 'new:today';
+  const cached = requests.get(key);
+  if (cached) return cached;
+  const request = loadNewReleaseBatch();
+  requests.set(key, request);
+  request.catch(() => requests.delete(key));
+  return request;
+}
+
 export function loadScene(sceneId: string, page = 0): Promise<Track[]> {
   const scene = sceneById(sceneId);
   if (!scene) return Promise.resolve([]);
-  const key = `${sceneId}:${page}`;
+  // The day is part of the key: a new morning never answers with yesterday's fifty.
+  const key = `${sceneId}:${page}:${dayKey()}`;
   const cached = requests.get(key);
   if (cached) return cached;
-  const request = (scene.kind === 'chart' ? loadChart(scene, page) : scene.kind === 'artists' ? loadArtistScene(scene, page) : loadFullTracks(page))
-    .then((tracks) => { scenePage.set(sceneId, Math.max(scenePage.get(sceneId) ?? 0, page + 1)); return tracks; });
+  // A chart page is only fifty wide, which leaves nothing to redraw the weekly fifty
+  // from, so the first page carries the next fifty as well.
+  const load = () => {
+    // Global is the chart Spotify publishes: the real songs, in the real order.
+    if (sceneId === 'global' && page === 0) return loadSpotifyGlobal();
+    return scene.kind === 'chart'
+      ? (page === 0
+        ? Promise.all([loadChart(scene, 0), loadChart(scene, 1).catch(() => [] as Track[])]).then(([first, second]) => mergeTracks(first, second))
+        : loadChart(scene, page))
+      : scene.kind === 'artists' ? loadArtistScene(scene, page) : loadFullTracks(page);
+  };
+
+  const request = load()
+    .then((tracks) => {
+      const consumed = scene.kind === 'chart' && page === 0 ? (sceneId === 'global' ? 1 : 2) : 1;
+      scenePage.set(sceneId, Math.max(scenePage.get(sceneId) ?? 0, page + consumed));
+      return tracks;
+    });
   requests.set(key, request);
   request.catch(() => requests.delete(key));
   return request;
@@ -250,18 +547,28 @@ export function loadMoreScene(sceneId: string): Promise<Track[]> {
   return request;
 }
 
+/** One spelling of a search, so the same word always answers with the same list. */
+export function searchTerm(query: string) {
+  return query.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
 export function searchSongs(query: string): Promise<Track[]> {
-  const key = `search:${query}`;
+  const term = searchTerm(query);
+  const key = `search:${term}`;
   const cached = requests.get(key);
   if (cached) return cached;
   const request = Promise.allSettled([
-    deezer<{ data?: DeezerTrack[] }>(`search?q=${encodeURIComponent(query)}&limit=50`).then((result) => keep((result.data ?? []).map((raw) => deezerTrack(raw, 'search')))),
-    audius<{ data?: AudiusSong[] }>(`tracks/search?query=${encodeURIComponent(query)}&limit=20`).then((payload) => keep((payload.data ?? []).map((song) => audiusTrack(song, 'search')))),
+    deezer<{ data?: DeezerTrack[] }>(`search?q=${encodeURIComponent(term)}&limit=50`).then((result) => keep((result.data ?? []).map((raw) => deezerTrack(raw, 'search')))),
+    audius<{ data?: AudiusSong[] }>(`tracks/search?query=${encodeURIComponent(term)}&limit=20`).then((payload) => keep((payload.data ?? []).map((song) => audiusTrack(song, 'search')))),
   ]).then((results) => {
     const done = results.filter((result): result is PromiseFulfilledResult<Track[]> => result.status === 'fulfilled');
     if (!done.length) throw new Error('Cannot reach the catalog. Check your connection and try again.');
-    // Complete streams first, then the famous chart entries.
-    return mergeTracks(...done.map((result) => result.value)).sort((a, b) => Number(b.fullLength) - Number(a.fullLength));
+    // Complete streams first, then the chart entries, then a fixed order: the same search never
+    // comes back in a different order (or with different covers) a second later.
+    return mergeTracks(...done.map((result) => result.value)).sort((a, b) =>
+      Number(b.fullLength) - Number(a.fullLength)
+      || (b.plays || 0) - (a.plays || 0)
+      || a.title.localeCompare(b.title));
   });
   requests.set(key, request);
   request.catch(() => requests.delete(key));
@@ -291,10 +598,41 @@ export async function artistTracks(artist: Artist): Promise<Track[]> {
   return request;
 }
 
+/**
+ * Same-vibe radio for anything that is not a chart: the seed artist's own tracks
+ * plus close artists, so "next" never just walks down a search result list.
+ */
+export async function similarTracks(seed: Track, limit = 30): Promise<Track[]> {
+  const numeric = Number(seed.artistId.replace('dz:', ''));
+  if (!Number.isFinite(numeric) || numeric <= 0) return [];
+  const key = `radio:${numeric}:${trackKey(seed)}`;
+  const cached = requests.get(key);
+  if (cached) return cached;
+
+  const request = (async () => {
+    const [related, own] = await Promise.allSettled([
+      deezer<{ data?: DeezerArtist[] }>(`artist/${numeric}/related?limit=12`),
+      deezer<{ data?: DeezerTrack[] }>(`artist/${numeric}/top?limit=15`),
+    ]);
+    const neighbours = related.status === 'fulfilled' ? (related.value.data ?? []).slice(0, 6) : [];
+    const lists = await Promise.allSettled(neighbours.map((artist) => deezer<{ data?: DeezerTrack[] }>(`artist/${artist.id}/top?limit=6`)));
+    const playable = [
+      ...(own.status === 'fulfilled' ? keep((own.value.data ?? []).map((raw) => deezerTrack(raw, 'radio'))) : []),
+      ...lists.flatMap((result) => result.status === 'fulfilled' ? keep((result.value.data ?? []).map((raw) => deezerTrack(raw, 'radio'))) : []),
+    ];
+    return randomOrder(mergeTracks(playable).filter((track) => trackKey(track) !== trackKey(seed))).slice(0, limit);
+  })();
+
+  requests.set(key, request);
+  request.catch(() => requests.delete(key));
+  return request;
+}
+
 export function readInitialCatalog(): Track[] {
   try {
     const stored = JSON.parse(localStorage.getItem('vibe.catalog') || 'null') as { time: number; tracks: Track[] } | null;
-    if (stored && Date.now() - stored.time < 3 * 3600000 && Array.isArray(stored.tracks)) {
+    // Two days: yesterday's charts show instantly while today's refresh runs behind them.
+    if (stored && Date.now() - stored.time < 48 * 3600000 && Array.isArray(stored.tracks)) {
       const usable = stored.tracks.filter((track) => typeof track?.id === 'string' && typeof track.audioUrl === 'string' && track.audioUrl.startsWith('https://') && typeof track.sceneId === 'string' && typeof track.fullLength === 'boolean');
       return mergeTracks(seedTracks, usable.slice(0, 1500));
     }
@@ -316,37 +654,101 @@ export function randomOrder<T>(items: T[]): T[] {
   return result;
 }
 
+/** Bumped once, so this build rebuilds every chart on its first run instead of tomorrow. */
+const LAST_SYNC_KEY = 'vibe.last_daily_refresh_v2';
+
+export interface PlaylistRefresh {
+  /** A new calendar day started, so every chart is pulled again and the fifties redrawn. */
+  changed: boolean;
+}
+
 /**
- * Daily auto-update: Checks date rollover.
- * When a new day starts, it invalidates cached requests and refreshes the playlists.
+ * Auto-update: checks the date rollover.
+ *
+ * A new day drops the cached chart requests so the next pull reaches the network, and the
+ * day-seeded order in scenePlaylist draws a different fifty. The saved catalog is kept on
+ * purpose: yesterday's chart stays on screen until today's answer arrives, instead of the
+ * app opening empty and waiting for eighteen scenes.
  */
-export async function checkDailyPlaylistUpdate(force = false): Promise<boolean> {
-  const today = new Date().toISOString().slice(0, 10);
-  const lastSync = localStorage.getItem('vibe.last_daily_sync');
-  if (!force && lastSync === today) {
-    return false;
-  }
+export async function checkDailyPlaylistUpdate(force = false): Promise<PlaylistRefresh> {
+  const today = dayKey();
+  const lastSync = localStorage.getItem(LAST_SYNC_KEY);
+  if (!force && lastSync === today) return { changed: false };
 
   try {
     requests.clear();
     pending.clear();
-    localStorage.removeItem('vibe.catalog');
-    localStorage.setItem('vibe.last_daily_sync', today);
-    localStorage.setItem('vibe.daily_sync_time', Date.now().toString());
-    return true;
+    scenePage.clear();
+    // The day is only recorded once a refresh really landed (markDailyPlaylistUpdated), so a
+    // morning where the network was down is retried instead of being skipped until tomorrow.
+    return { changed: true };
   } catch (err) {
     console.warn('[Daily Update] Error during check:', err);
-    return false;
+    return { changed: false };
   }
 }
 
+/** Called after every Top 50 was pulled again: the day counts as done only then. */
+export function markDailyPlaylistUpdated() {
+  try {
+    localStorage.setItem(LAST_SYNC_KEY, dayKey());
+    localStorage.setItem('vibe.daily_sync_time', Date.now().toString());
+  } catch { /* Storage is optional, including in private browsing. */ }
+}
+
 export function getDailySyncInfo() {
-  const today = new Date().toISOString().slice(0, 10);
-  const lastSync = localStorage.getItem('vibe.last_daily_sync');
+  const today = dayKey();
+  const lastSync = localStorage.getItem(LAST_SYNC_KEY);
   return {
     today,
     isUpdatedToday: lastSync === today,
   };
+}
+
+/* ---------- New music, kept fresh once a day ---------- */
+
+const NEW_RELEASES_KEY = 'vibe.new_releases';
+
+export interface NewReleasesCache {
+  /** Local calendar day of the refresh, so "every day" follows the listener's clock. */
+  day: string;
+  updatedAt: number;
+  tracks: Track[];
+}
+
+export function dayKey(date = new Date()) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+export function readNewReleases(): NewReleasesCache | null {
+  try {
+    const stored = JSON.parse(localStorage.getItem(NEW_RELEASES_KEY) || 'null') as NewReleasesCache | null;
+    if (stored && Array.isArray(stored.tracks)) return stored;
+  } catch { /* Storage is optional, including in private browsing. */ }
+  return null;
+}
+
+/** True when today's releases have already been pulled on this device. */
+export const newReleasesAreFresh = () => readNewReleases()?.day === dayKey();
+
+function saveNewReleases(cache: NewReleasesCache) {
+  try { localStorage.setItem(NEW_RELEASES_KEY, JSON.stringify(cache)); } catch { /* The list still shows for this session. */ }
+}
+
+/**
+ * Pulls today's releases and reports which ones were not in yesterday's list,
+ * so the app can say "12 new tracks today" instead of reloading silently.
+ */
+export async function refreshNewReleases(): Promise<{ cache: NewReleasesCache; added: Track[]; firstRun: boolean }> {
+  const previous = readNewReleases();
+  const known = new Set((previous?.tracks ?? []).map(trackKey));
+  requests.delete('new:today');
+
+  const tracks = await loadNewReleases();
+  const cache: NewReleasesCache = { day: dayKey(), updatedAt: Date.now(), tracks: mergeTracks(tracks).slice(0, 60) };
+  saveNewReleases(cache);
+
+  return { cache, added: cache.tracks.filter((track) => !known.has(trackKey(track))), firstRun: !previous };
 }
 
 export { scenes };

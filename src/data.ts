@@ -5,7 +5,7 @@ import type { Scene, Track } from './types';
  * charts; place scenes use the top tracks of the artists who define that scene.
  */
 export const scenes: Scene[] = [
-  { id: 'global', name: 'Global Top 50', short: 'Global', kicker: 'THE WORLD RIGHT NOW', blurb: 'The fifty biggest tracks on the planet this week.', color: '#f6b93b', kind: 'chart', genreId: 0 },
+  { id: 'global', name: 'Global Top 50', short: 'Global', kicker: 'THE WORLD RIGHT NOW', blurb: 'The fifty biggest tracks on the planet right now.', color: '#f6b93b', kind: 'chart', genreId: 0 },
 
   { id: 'morocco', name: 'Morocco Top 50', short: 'Morocco', kicker: 'MEN CASA L MAGHREB KAMLO', blurb: 'ElGrandeToto, Stormy, Draganov, Dizzy DROS, Don Bigg, Saad Lamjarred and the rest of the Moroccan scene.', color: '#3553e8', kind: 'artists', region: 'Morocco', artists: [
     { name: 'ElGrandeToto', id: 52463032 }, { name: 'Stormy', id: 3615211 }, { name: 'Draganov' }, { name: 'Tagne' },
@@ -50,7 +50,24 @@ export const scenes: Scene[] = [
   { id: 'fulltracks', name: 'Full Tracks 50', short: 'Full tracks', kicker: 'COMPLETE, START TO FINISH', blurb: 'Independent artists whose whole songs stream in full, with no time limit.', color: '#5fd7b1', kind: 'audius' },
 ];
 
-export const sceneById = (id: string) => scenes.find((scene) => scene.id === id);
+/** New music is not one of the twenty charts, but it plays and colours like one. */
+export const newReleasesScene: Scene = {
+  id: 'new', name: 'New music', short: 'New', kicker: 'FRESH EVERY DAY',
+  blurb: 'Today’s releases, pulled fresh and ranked by release date. The app refreshes them once a day on its own.',
+  color: '#5fd7b1', kind: 'chart',
+};
+
+/** Same-vibe radio started from a search result or a saved track. */
+export const radioScene: Scene = {
+  id: 'radio', name: 'Radio', short: 'Radio', kicker: 'SAME VIBE, NEW TRACKS',
+  blurb: 'The artist you picked, then close artists in the same lane. It keeps going without repeating.',
+  color: '#8a4fd0', kind: 'chart',
+};
+
+export const sceneById = (id: string) =>
+  id === newReleasesScene.id ? newReleasesScene
+    : id === radioScene.id ? radioScene
+      : scenes.find((scene) => scene.id === id);
 
 function seed(input: { id: string; title: string; artist: string; handle: string; duration: number; artwork: string; permalink: string; plays: number; released: string; genre: string }): Track {
   return {
@@ -70,6 +87,18 @@ export const seedTracks: Track[] = [
   seed({ id: '6xMx2X3', title: 'Judy Chop', artist: 'Grixxly', handle: 'Grixxly', duration: 233, artwork: 'https://audius-creator-2.theblueprint.xyz/content/baeaaaiqseadzwupgypcvhj5sbxnkw3x2apzi6xuecykkqncj7kpp6b4wvfvw2/480x480.jpg', permalink: '/Grixxly/judy-chop', plays: 337, released: '2024-05-01T05:00:00Z', genre: 'Hip-Hop/Rap' }),
   seed({ id: 'EGJVvJr', title: 'Give It Up', artist: 'Narshwhal', handle: 'narshwhal', duration: 291, artwork: 'https://v.monophonic.digital/content/baeaaaiqsedvp2cfsqvkdhrjova3cfjdxiivywjqix45xa3d4xqv7q4kx3fx2i/480x480.jpg', permalink: '/narshwhal/narshwhal-give-it-up', plays: 137, released: '2026-09-29T18:22:24Z', genre: 'House' }),
 ];
+
+/** "New today", "3 days ago" — how fresh a release actually is. */
+export function formatReleaseDate(value?: string) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  const days = Math.floor((Date.now() - date.getTime()) / 86400000);
+  if (days <= 0) return 'New today';
+  if (days === 1) return 'New yesterday';
+  if (days < 30) return `${days} days ago`;
+  return date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+}
 
 export function formatTime(seconds: number) {
   if (!Number.isFinite(seconds) || seconds < 0) return '0:00';

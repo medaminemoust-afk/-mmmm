@@ -13,7 +13,7 @@ import { formatReleaseDate, formatTime, newReleasesScene, sceneById, scenes } fr
 import { useMusicPlayer } from './hooks/useMusicPlayer';
 import { useStoredState } from './hooks/useStoredState';
 import { configureAppShell } from './lib/appShell';
-import { artistFromTrack, artistTracks as fetchArtistTracks, checkDailyPlaylistUpdate, dayLabel, isFreshTrack, loadMoreScene, loadScene, mergeTracks, newReleasesAreFresh, rankTracks, readInitialCatalog, readNewReleases, refreshNewReleases, saveCatalog, scenePlaylist, searchArtists, searchSongs, similarTracks, trackKey, topFifty } from './services/catalog';
+import { artistFromTrack, artistTracks as fetchArtistTracks, checkDailyPlaylistUpdate, dayLabel, isFreshTrack, loadMoreScene, loadScene, markDailyPlaylistUpdated, mergeTracks, newReleasesAreFresh, rankTracks, readInitialCatalog, readNewReleases, refreshNewReleases, saveCatalog, scenePlaylist, searchArtists, searchSongs, searchTerm, similarTracks, trackKey, topFifty } from './services/catalog';
 import { buildFreshForYou, buildMotivation, buildTasteMix, emptyTaste, recordLike, recordPlay, recordSkip, tasteHighlights, type TasteProfile } from './services/taste';
 import { mirrorFollow, mirrorLike, mirrorListening, mirrorPlay, mirrorPlaylistCreate, mirrorPlaylistTrack, mirrorSearch, mirrorSkip } from './services/cloud';
 import { fetchInsights, runCloudSync, type ListeningInsights } from './services/sync';
@@ -31,26 +31,35 @@ const pageTitles: Record<View, string> = {
 
 const REGION_SCENES = ['morocco', 'usa', 'europe', 'afro'];
 
+/** Lower case, no accents, no punctuation: "Stop The Wedding!" and "stop the wedding" are one. */
+const fold = (value: string) => value.toLowerCase().normalize('NFKD')
+  .replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9\u00c0-\u024f]+/g, ' ').trim();
+
 /**
  * How well a song answers what was typed. A word on its own is the strongest signal:
  * typing "life" must put the songs called Life first, then songs that start with it,
- * then any song that carries the word, and only then everything else.
+ * then any song that carries the word, and only then everything else. A song that is on a
+ * real chart right now wins over a same-titled cover, which is why "Stop The Wedding!"
+ * opens with Ashe's record and not a karaoke upload.
  */
 function searchScore(track: Track, term: string): number {
-  const title = track.title.toLowerCase();
-  const artist = track.artist.toLowerCase();
-  const album = (track.album || '').toLowerCase();
-  const words = title.split(/[^a-z0-9\u00c0-\u024f']+/i).filter(Boolean);
-  if (title === term) return 120;
-  if (artist === term) return 110;
+  const title = fold(track.title);
+  const artist = fold(track.artist);
+  const album = fold(track.album || '');
+  const asked = fold(term);
+  if (!asked) return 0;
+  const words = title.split(' ').filter(Boolean);
+  const onChart = track.chartPosition ? 12 : 0;
+  if (title === asked) return 120 + onChart;
+  if (artist === asked) return 110 + onChart;
   let score = 0;
-  if (title.startsWith(term)) score += 70;
-  if (artist.startsWith(term)) score += 55;
-  if (words.includes(term)) score += 45;
-  if (title.includes(term)) score += 30;
-  if (artist.includes(term)) score += 20;
-  if (album.includes(term)) score += 5;
-  return score;
+  if (title.startsWith(asked)) score += 70;
+  if (artist.startsWith(asked)) score += 55;
+  if (words.includes(asked)) score += 45;
+  if (title.includes(asked)) score += 30;
+  if (artist.includes(asked)) score += 20;
+  if (album.includes(asked)) score += 5;
+  return score ? score + onChart : 0;
 }
 
 /** Best match first, keeping the catalog's own order for songs that score the same. */
@@ -93,6 +102,10 @@ export default function App() {
   const [searchBusy, setSearchBusy] = useState(false);
   const [searchError, setSearchError] = useState('');
   const [searchRetry, setSearchRetry] = useState(0);
+  /** The word the songs on screen belong to: typing never reshuffles them letter by letter. */
+  const [settledTerm, setSettledTerm] = useState('');
+  /** The last word that really found songs, so one wrong letter never empties the screen. */
+  const lastSearch = useRef<{ term: string; tracks: Track[]; artists: Artist[] }>({ term: '', tracks: [], artists: [] });
   const [activeArtist, setActiveArtist] = useState<Artist | null>(null);
   const [artistBusy, setArtistBusy] = useState(false);
   const [playlistId, setPlaylistId] = useState<string | null>(null);
@@ -271,7 +284,11 @@ export default function App() {
         if (tracks.length >= 10) replaceScene(scene.id, tracks);
         await new Promise((resolve) => setTimeout(resolve, 400));
       }
-      if (!cancelled) notify('Every Top 50 is up to date for today.');
+      if (!cancelled) {
+        // Only now does today count as done, so a refresh that fell over is tried again.
+        markDailyPlaylistUpdated();
+        notify('Every Top 50 is up to date for today.');
+      }
     };
 
     void refreshEverything(true);
@@ -427,22 +444,41 @@ export default function App() {
 
   useEffect(() => {
     if (view !== 'search' || !query.trim()) {
-      setSearchBusy(false); setFoundTracks([]); setFoundArtists([]); setSearchError('');
+      setSearchBusy(false); setFoundTracks([]); setFoundArtists([]); setSettledTerm(''); setSearchError('');
+      lastSearch.current = { term: '', tracks: [], artists: [] };
       return;
     }
     let cancelled = false;
     setSearchBusy(true); setSearchError('');
+    const term = searchTerm(query);
+    if (!term) return;
     const timer = setTimeout(() => {
-      const term = query.trim();
       void Promise.allSettled([searchSongs(term), searchArtists(term)]).then((results) => {
         if (cancelled) return;
         const tracks = results[0];
         const artistsFound = results[1];
-        if (tracks.status === 'fulfilled') { setFoundTracks(tracks.value); addToCatalog(tracks.value); mirrorSearch(term, tracks.value.length); }
-        if (artistsFound.status === 'fulfilled') setFoundArtists(artistsFound.value);
+        // The list on screen is replaced in one go, with its own word: the previous results and
+        // their covers stay put while the next keystroke is still being searched.
+        if (tracks.status === 'fulfilled') {
+          const found = tracks.value;
+          const artists = artistsFound.status === 'fulfilled' ? artistsFound.value : [];
+          const previous = lastSearch.current;
+          // Adding or deleting a letter must not wipe everything: when this longer spelling finds
+          // no song, the last word that matched stays on screen with its covers.
+          const keepPrevious = !found.length && previous.tracks.length > 0 && term.startsWith(previous.term);
+          if (!keepPrevious) {
+            lastSearch.current = { term, tracks: found, artists };
+            setFoundTracks(found); setSettledTerm(term); setFoundArtists(artists);
+            addToCatalog(found); mirrorSearch(term, found.length);
+          } else if (artists.length) {
+            setFoundArtists(artists);
+          }
+        } else if (artistsFound.status === 'fulfilled') {
+          setFoundArtists(artistsFound.value);
+        }
         if (tracks.status === 'rejected' && artistsFound.status === 'rejected') setSearchError('Cannot reach the charts. Check your connection and try again.');
       }).finally(() => { if (!cancelled) setSearchBusy(false); });
-    }, 300);
+    }, 450);
     return () => { cancelled = true; clearTimeout(timer); };
   }, [query, view, addToCatalog, searchRetry]);
 
@@ -479,7 +515,7 @@ export default function App() {
    * result lands before the network answers) plus the live search, best match on top.
    */
   const searchSongsRanked = useMemo(() => {
-    const term = query.trim().toLowerCase();
+    const term = settledTerm;
     if (!term) return [] as Track[];
     const local = catalog.filter((track) => searchScore(track, term) > 0).slice(0, 24);
     const seen = new Set<string>();
@@ -496,8 +532,11 @@ export default function App() {
       seen.add(key);
       merged.push(track);
     });
-    return rankForQuery(merged, term);
-  }, [catalog, foundTracks, query]);
+    // A spelling nothing matches exactly still shows what the catalog answered: one extra letter
+    // must never turn the page into "nothing found".
+    const ranked = rankForQuery(merged, term);
+    return ranked.length ? ranked : merged;
+  }, [catalog, foundTracks, settledTerm]);
 
   /** The three personal playlists, rebuilt whenever the taste or the catalog changes. */
   const mixes = useMemo(() => [

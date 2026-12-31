@@ -59,4 +59,10 @@ export interface UserPlaylist {
   createdAt: number;
 }
 
-export type View = 'discover' | 'charts' | 'search' | 'library' | 'liked' | 'recent' | 'playlist' | 'artist';
+export type View = 'discover' | 'charts' | 'new' | 'search' | 'library' | 'liked' | 'recent' | 'playlist' | 'artist' | 'insights' | 'downloads';
+
+/** The browser's install prompt, which turns the site into a home screen app. */
+export interface InstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice?: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
