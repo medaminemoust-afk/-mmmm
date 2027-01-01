@@ -99,8 +99,8 @@ jobs:
           git init -q
           git config user.name "vibe ci"
           git config user.email "ci@vibe.invalid"
-          cp "$GITHUB_WORKSPACE/ios/vibe-unsigned.ipa" vibe-1.8.9-unsigned.ipa
-          git add vibe-1.8.9-unsigned.ipa
+          cp "$GITHUB_WORKSPACE/ios/vibe-unsigned.ipa" vibe-1.9.5-unsigned.ipa
+          git add vibe-1.9.5-unsigned.ipa
           git commit -q -m "vibe iOS unsigned IPA ${GITHUB_RUN_NUMBER}"
           git branch -M ipa
           git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${{ github.repository }}.git"
