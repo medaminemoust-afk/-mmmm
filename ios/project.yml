@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.9.6"
-    CURRENT_PROJECT_VERSION: "28"
+    MARKETING_VERSION: "1.9.7"
+    CURRENT_PROJECT_VERSION: "29"
     ENABLE_USER_SCRIPT_SANDBOXING: NO
 targets:
   VibeApp:
@@ -31,7 +31,7 @@ targets:
       path: VibeApp/Info.plist
       properties:
         CFBundleDisplayName: vibe
-        CFBundleShortVersionString: "1.9.6"
+        CFBundleShortVersionString: "1.9.7"
         CFBundleVersion: "28"
         UILaunchScreen: {}
         UIBackgroundModes:
