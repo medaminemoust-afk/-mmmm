@@ -129,3 +129,5 @@ jobs:
           done
           echo "the IPA was built and uploaded as an artifact, but GitHub refused to publish the release"
           exit 1
+
+# retrigger 1.9.7 night sky build
